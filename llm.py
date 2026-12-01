@@ -60,8 +60,10 @@ def model_name() -> str:
 
 
 def _post(url: str, body: dict, headers: dict) -> dict:
+    # A named User-Agent: Cloudflare-fronted APIs (e.g. Groq) reject Python's default "Python-urllib" with 403 / 1010
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
-                                 headers={"Content-Type": "application/json", **headers})
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": "promo-finder/1.0", **headers})
     with urllib.request.urlopen(req, timeout=180) as r:
         return json.loads(r.read().decode())
 
