@@ -42,6 +42,7 @@ OPENAI_COMPAT = {
 }
 _last_call = 0.0
 _rate_lock = threading.Lock()
+_no_temp = set()  # models that refused our temperature setting (newer "thinking" models set their own)
 
 
 class ConfigError(RuntimeError):
@@ -68,26 +69,28 @@ def _post(url: str, body: dict, headers: dict) -> dict:
         return json.loads(r.read().decode())
 
 
-def _raw_call(prompt: str, system: str, model: str) -> str:
+def _raw_call(prompt: str, system: str, model: str, use_temp: bool = True) -> str:
     provider, _, name = model.partition("/")
-    temp = float(os.getenv("LLM_TEMPERATURE", "0.3"))
+    # Temperature (randomness) is sent only to models that accept it; see _no_temp in call()
+    t = {"temperature": float(os.getenv("LLM_TEMPERATURE", "0.3"))} if use_temp else {}
 
     if provider == "gemini":
         key = _key("GEMINI_API_KEY")
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent?key={key}"
         if name.startswith("gemma"):  # Gemma on this API: no system role / JSON mode, so inline it
             body = {"contents": [{"role": "user", "parts": [{"text": system + "\n\n" + prompt}]}],
-                    "generationConfig": {"temperature": temp}}
+                    "generationConfig": {**t}}
         else:
             body = {"systemInstruction": {"parts": [{"text": system}]},
                     "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": temp, "responseMimeType": "application/json"}}
+                    "generationConfig": {**t, "responseMimeType": "application/json"}}
         r = _post(url, body, {})
         return "".join(p.get("text", "") for p in r["candidates"][0]["content"]["parts"] if not p.get("thought"))
 
     if provider == "anthropic":
+        # 16000: newer Claude models think before answering, and the thinking counts toward max_tokens
         r = _post("https://api.anthropic.com/v1/messages",
-                  {"model": name, "max_tokens": 8000, "temperature": temp, "system": system,
+                  {"model": name, "max_tokens": 16000, **t, "system": system,
                    "messages": [{"role": "user", "content": prompt}]},
                   {"x-api-key": _key("ANTHROPIC_API_KEY"), "anthropic-version": "2023-06-01"})
         return "".join(b.get("text", "") for b in r["content"])
@@ -95,7 +98,7 @@ def _raw_call(prompt: str, system: str, model: str) -> str:
     if provider in OPENAI_COMPAT:
         base, key_env = OPENAI_COMPAT[provider]
         headers = {"Authorization": f"Bearer {_key(key_env)}"} if key_env else {}
-        body = {"model": name, "temperature": temp,
+        body = {"model": name, **t,
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": prompt}]}
         if provider != "ollama":
@@ -138,11 +141,17 @@ def call(prompt: str, system: str = "", tag: str = "call", raw_dir: Path | None 
                     time.sleep(wait)
                 _last_call = time.time()
             try:
-                text = _raw_call(prompt, system, model)
+                text = _raw_call(prompt, system, model, use_temp=model not in _no_temp)
                 extract_json(text)  # validate before caching
                 break
             except urllib.error.HTTPError as e:
-                err = f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}"
+                body = e.read().decode(errors="replace")
+                err = f"HTTP {e.code}: {body[:300]}"
+                # Newer "thinking" models (e.g. Claude Opus 5.5) set their own temperature and reject ours
+                # with a 400: remember that model and send the request again without it
+                if e.code == 400 and "temperature" in body.lower() and model not in _no_temp:
+                    _no_temp.add(model)
+                    continue
                 if e.code not in (429, 500, 502, 503, 504):
                     raise RuntimeError(err)
                 time.sleep(min(60, 5 * 2 ** attempt))
